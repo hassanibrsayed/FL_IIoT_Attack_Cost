@@ -1,0 +1,7 @@
+partition,aggregator,n_seeds,clean_f1,cost_clients,cost_fraction,incomplete_seeds
+dir0.1,cclip,5,0.395,3 [3..5],0.15,0
+dir0.1,median,5,0.392,4 [3..5],0.20,0
+dir0.1,trimmed,5,0.393,4 [4..5],0.20,0
+iid,cclip,5,0.489,10 [10..10],0.50,0
+iid,median,5,0.49,10 [9..10],0.50,0
+iid,trimmed,5,0.489,7 [7..7],0.35,0

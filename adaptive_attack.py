@@ -23,6 +23,10 @@ Heterogeneity-aware defences (added for the revision):
                    previous round's aggregate, --cclip-iters iterations, tau = median distance ||x_i - v|| (parameter-free)
   bucket_<rule>    bucketing (Karimireddy et al., ICLR 2022): random buckets of --bucket-size updates are averaged,
                    then <rule> (median, trimmed or cclip) is applied to the bucket means
+--curve mode: trains only the clean (m = 0) models and evaluates the global model after every round (curve.csv),
+  to show convergence and to pick training lengths for the matched-quality controls.
+--parts: run only the listed partitions (e.g. --parts iid). All partitions are still drawn from the seed's generator,
+  so a partition is identical to the one in the full run with the same seed.
 --dispersion mode: trains only the clean (m = 0) models and logs, every round, how spread out the honest updates are
   (rel_spread = mean ||h_i - mean|| / ||mean||, pair_cos = mean pairwise cosine, cos_to_mean, coord_snr, norm_cv);
   output dispersion.csv (mean over all rounds and over the last 10 rounds). Used to test the mechanism behind the
@@ -234,11 +238,14 @@ def run(args):
                     coord_snr=float((H.std(0) / mu.abs().clamp_min(1e-12)).median()),
                     norm_cv=float(nr.std() / nr.mean()))
 
+    curve_path = os.path.join(args.out, "curve.csv")
+    curve_rows = pd.read_csv(curve_path).to_dict("records") if os.path.exists(curve_path) else []
+    curve_done = {(int(r["seed"]), r["partition"], r["aggregator"]) for r in curve_rows}
     disp_path = os.path.join(args.out, "dispersion.csv")
     disp_rows = pd.read_csv(disp_path).to_dict("records") if os.path.exists(disp_path) else []
     disp_done = {(int(r["seed"]), r["partition"], r["aggregator"]) for r in disp_rows}
 
-    def fit(agg, mal, strat, m, seed, data, sizes, rec=None):
+    def fit(agg, mal, strat, m, seed, data, sizes, rec=None, curve=None):
         torch.manual_seed(args.seed + seed)
         gen = torch.Generator().manual_seed(args.seed + seed)
         STATE.clear()
@@ -246,7 +253,7 @@ def run(args):
         model, work = make(), make()
         g = p2v(model.parameters()).detach().clone()
         honest_ids = [k for k in range(K) if k not in mal]
-        for _ in range(args.rounds):
+        for rnd in range(args.rounds):
             honest, poison = [], []
             for k in range(K):
                 Xc, yc = data[k]
@@ -269,6 +276,9 @@ def run(args):
                 D = torch.cat([H, c.unsqueeze(0).repeat(m, 1)])
                 sz = torch.cat([sizes[honest_ids], sizes[sorted(mal)]])
             g = g + aggregate(agg, D, sz)
+            if curve is not None:
+                v2p(g.clone(), model.parameters())
+                curve.append((rnd + 1,) + evaluate(model))
         v2p(g.clone(), model.parameters())
         return evaluate(model)
 
@@ -284,9 +294,24 @@ def run(args):
         for pname, alpha in parts_cfg:
             parts = partition(alpha, rng)
             mal_order = rng.permutation(K)             # same draw order as the static study
+            if args.parts and pname not in args.parts:  # drawn above so that later partitions stay identical
+                continue
             sizes = torch.tensor([max(len(p), 1) for p in parts], dtype=torch.float32, device=dev)
             data = [(torch.tensor(Xtr[p], device=dev), torch.tensor(ytr[p], device=dev)) for p in parts]
             for agg in args.aggs:
+                if args.curve:
+                    if (seed, pname, agg) in curve_done:
+                        continue
+                    t0 = time.time()
+                    cv = []
+                    fit(agg, set(), None, 0, seed, data, sizes, curve=cv)
+                    for (r_, f_, rc_, fa_) in cv:
+                        curve_rows.append(dict(seed=seed, partition=pname, aggregator=agg, round=r_, macro_f1=f_,
+                                               attack_recall=rc_, false_alarm=fa_))
+                    pd.DataFrame(curve_rows).to_csv(curve_path, index=False)
+                    print(f"[{time.time()-t0:5.1f}s] curve {seed} {pname} {agg}: f1 r1={cv[0][1]:.3f} "
+                          f"r{len(cv)}={cv[-1][1]:.3f}", flush=True)
+                    continue
                 if args.dispersion:
                     if (seed, pname, agg) in disp_done:
                         continue
@@ -444,9 +469,15 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--summary-only", action="store_true")
     ap.add_argument("--dispersion", action="store_true", help="clean runs only; log honest-update dispersion")
+    ap.add_argument("--curve", action="store_true", help="clean runs only; evaluate after every round")
+    ap.add_argument("--parts", nargs="*", default=None, help="run only these partitions, e.g. iid dir0.1")
     ap.add_argument("--bucket-size", type=int, default=2)
     ap.add_argument("--cclip-iters", type=int, default=3)
     args = ap.parse_args()
+    if args.curve:
+        run(args)
+        print(f"\ncurve saved in ./{args.out}/curve.csv")
+        return
     if args.dispersion:
         run(args)
         print(f"\ndispersion saved in ./{args.out}/dispersion.csv")

@@ -1,0 +1,4 @@
+aggregator,n,mean_diff,dir_cheaper,equal,dir_costlier,p
+cclip,5,6.6,5,0,0,0.0625
+median,5,6.0,5,0,0,0.0625
+trimmed,5,2.8,5,0,0,0.0625

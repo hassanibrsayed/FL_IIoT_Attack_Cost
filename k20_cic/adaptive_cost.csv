@@ -1,0 +1,7 @@
+partition,aggregator,n_seeds,cost_recall,cost_f1,cost_any
+dir0.1,cclip,5,5 [4..>10],3 [3..5],3 [3..5]
+dir0.1,median,5,6 [4..>10],4 [3..5],4 [3..5]
+dir0.1,trimmed,5,5 [4..>10],4 [4..5],4 [4..5]
+iid,cclip,5,10 [10..10],10 [10..10],10 [10..10]
+iid,median,5,10 [9..10],10 [10..10],10 [9..10]
+iid,trimmed,5,7 [7..7],7 [7..7],7 [7..7]
