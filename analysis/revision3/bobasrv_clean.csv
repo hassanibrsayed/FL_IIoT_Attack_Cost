@@ -1,0 +1,7 @@
+dataset,partition,n_seeds,clean_f1,clean_recall,clean_false_alarm
+Edge-IIoTset,dir0.1,5,0.175 ± 0.057,0.937,0.4
+Edge-IIoTset,dir0.5,5,0.210 ± 0.049,0.902,0.01
+Edge-IIoTset,iid,5,0.187 ± 0.048,0.909,0.0
+CIC-IoT2023,dir0.1,5,0.078 ± 0.035,1.0,1.0
+CIC-IoT2023,dir0.5,5,0.068 ± 0.013,1.0,1.0
+CIC-IoT2023,iid,5,0.038 ± 0.020,1.0,1.0

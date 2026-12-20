@@ -1,0 +1,4 @@
+partition,aggregator,n_seeds,cost_recall,cost_f1,cost_any
+dir0.1,boba,10,5 [3..5],3.5 [1..4],3.5 [1..4]
+dir0.5,boba,10,4.5 [3..>5],3 [2..5],3 [2..5]
+iid,boba,10,5 [4..5],5 [4..5],5 [4..5]

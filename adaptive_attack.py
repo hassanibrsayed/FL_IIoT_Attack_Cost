@@ -1,7 +1,8 @@
 """
 Adaptive (aggregator-aware, full-knowledge, colluding) attacker for the FL-IDS study.
 
-Threat model (worst case, so the numbers are a LOWER bound on attack cost):
+Threat model (strong attacker; the attacker searches a finite set of strategies, so each reported cost is an
+UPPER bound on the number of clients an optimal attacker would need):
   * the attacker controls m of K clients and they collude;
   * each round it sees the honest clients' updates (full knowledge) and the
     aggregation rule;
@@ -23,6 +24,23 @@ Heterogeneity-aware defences (added for the revision):
                    previous round's aggregate, --cclip-iters iterations, tau = median distance ||x_i - v|| (parameter-free)
   bucket_<rule>    bucketing (Karimireddy et al., ICLR 2022): random buckets of --bucket-size updates are averaged,
                    then <rule> (median, trimmed or cclip) is applied to the bucket means
+BOBA (Bao, Wu & He, AISTATS 2024), added for the second revision:
+  boba             two-stage BOBA as in the authors' code (github.com/baowenxuan/BOBA): the server keeps
+                   --boba-server-per-class labelled training rows per class and, every round, computes one update per
+                   class from the current global model (same optimiser and the same number of local steps as the median
+                   client). Stage 1 initialises a PCA subspace from these C server updates and alternates between selecting
+                   the k = K - --boba-f client updates closest to it and refitting it on them (--boba-iters). Stage 2
+                   expresses every projected update as an affine combination of the projected server updates, keeps the
+                   updates whose smallest coefficient is >= --boba-pmin (at least the k largest) and averages them in the
+                   subspace. The authors use a (C-1)-dimensional subspace; with K - f < C (here K = 10 and C = 15 or 34)
+                   a PCA fitted on k client updates has at most k - 1 dimensions, so the refitted subspace has
+                   min(C - 1, k - 1) dimensions.
+  boba_srv         BOBA with the subspace fitted on the C server updates only (the authors' "without stage 1" ablation),
+                   so the subspace keeps C - 1 dimensions whatever K is.
+  BOBA-aware strategies (the attacker sees the honest updates H, not the server's data):
+  subu             c = mu + P(u - mu), the poison update projected onto the affine hull of the honest updates
+  subrev           c = mu - 2 P(mu), the honest mean reflected inside that hull
+  (P = orthogonal projector onto span{h_i - mu}).
 --curve mode: trains only the clean (m = 0) models and evaluates the global model after every round (curve.csv),
   to show convergence and to pick training lengths for the matched-quality controls.
 --parts: run only the listed partitions (e.g. --parts iid). All partitions are still drawn from the seed's generator,
@@ -52,11 +70,16 @@ import pandas as pd
 
 import poc_edge_iiot as P
 
+try:
+    import torch
+except ImportError:      # summary-only use without torch
+    torch = None
+
 warnings.filterwarnings("ignore")
 STRATS = ["boost1", "boostK", "lie1", "lie25", "rev3"]
 
 
-def craft(strat, mu, sd, u, K, m, hn=None):
+def craft(strat, mu, sd, u, K, m, hn=None, H=None):
     # hn = median L2 norm of the honest updates this round. "revn"/"boostn" are the
     # defence-aware strategies: same directions as rev3/boostK but with the norm
     # capped at hn, i.e. right at the clipping bound, so clipping cannot shrink them.
@@ -67,6 +90,10 @@ def craft(strat, mu, sd, u, K, m, hn=None):
         uh = u / u.norm().clamp_min(1e-12)
         v = {"blend5": 0.5 * mh + 0.5 * uh, "blend8": 0.2 * mh + 0.8 * uh, "revblend": -mh + uh}[strat]
         return v / v.norm().clamp_min(1e-12) * hn
+    if strat in ("subu", "subrev"):
+        Q = torch.linalg.qr((H - mu).T).Q           # orthonormal basis of span{h_i - mu}
+        P = lambda v: Q @ (Q.T @ v)
+        return mu + P(u - mu) if strat == "subu" else mu - 2.0 * P(mu)
     if strat == "revn":
         return -mu / mu.norm().clamp_min(1e-12) * hn
     if strat == "boostn":
@@ -103,6 +130,15 @@ def run(args):
     ytr, yte = yi[tr], yi[te]
     Xte_t = torch.tensor(Xte, device=dev)
     d, C, K = Xtr.shape[1], len(classes), args.clients
+    # BOBA server data: a copy of --boba-server-per-class training rows of every class, drawn with a separate generator
+    # so that the client partitions stay identical to those of the other studies
+    srng = np.random.default_rng(args.seed + 99991)
+    SRV = []
+    for c in range(C):
+        ci = np.where(ytr == c)[0]
+        pick = srng.choice(ci, size=min(args.boba_server_per_class, len(ci)), replace=False) if len(ci) else ci
+        if len(pick):
+            SRV.append((torch.tensor(Xtr[pick], device=dev), torch.tensor(ytr[pick], device=dev)))
 
     def make():
         return nn.Sequential(nn.Linear(d, 128), nn.ReLU(), nn.Linear(128, 64),
@@ -138,9 +174,52 @@ def run(args):
                 opt.step()
         return p2v(work.parameters()).detach() - gvec
 
+    def server_update(work, gvec, Xs, ys, steps, gen):
+        """one update per class, from the global model, with the same optimiser and number of steps as a client"""
+        v2p(gvec.clone(), work.parameters())
+        opt = torch.optim.Adam(work.parameters(), lr=1e-3)
+        lossf = nn.CrossEntropyLoss()
+        n = len(ys)
+        for _ in range(steps):
+            b = torch.randint(0, n, (min(256, n),), generator=gen).to(dev)
+            opt.zero_grad()
+            lossf(work(Xs[b]), ys[b]).backward()
+            opt.step()
+        return p2v(work.parameters()).detach() - gvec
+
+    def pca_fit(M, r):
+        mean = M.mean(0)
+        U, S, Vh = torch.linalg.svd(M - mean, full_matrices=False)
+        return mean, Vh[:r]                       # r x dim, orthonormal rows
+
+    def boba(D, S, srv_only):
+        k = max(1, len(D) - args.boba_f)
+        mean, V = pca_fit(S, len(S) - 1)
+        if not srv_only:
+            sel = None
+            for _ in range(args.boba_iters):
+                Z = (D - mean) @ V.T
+                dist = ((D - mean - Z @ V) ** 2).sum(1)
+                new = set(torch.argsort(dist)[:k].tolist())
+                if new == sel:
+                    break
+                sel = new
+                idx = sorted(sel)
+                mean, V = pca_fit(D[idx], min(len(S) - 1, len(idx) - 1))
+        Z = (D - mean) @ V.T                                   # n x r
+        Zs = (S - mean) @ V.T                                  # C x r
+        one = lambda A: torch.cat([A, torch.ones(len(A), 1, device=A.device)], 1)
+        coef = one(Z) @ torch.linalg.pinv(one(Zs))            # n x C, affine coefficients
+        low = coef.min(1).values
+        order = torch.argsort(low)
+        keep = torch.where(low >= args.boba_pmin)[0] if low[order[-k]] > args.boba_pmin else order[-k:]
+        return mean + Z[keep].mean(0) @ V
+
     STATE = {}   # per-training-run state: centred-clipping history and the bucketing generator
 
     def aggregate(name, D, sizes):
+        if name in ("boba", "boba_srv"):
+            return boba(D, STATE["srv"], name == "boba_srv")
         if name.startswith("bucket_"):
             s_ = args.bucket_size
             perm = torch.randperm(len(D), generator=STATE["gen"]).to(D.device)
@@ -266,13 +345,17 @@ def run(args):
                 else:
                     honest.append(local_train(work, g, Xc, yc, gen))
             H = torch.stack(honest)
+            if agg.startswith("boba"):
+                steps = (int(np.median([max(1, -(-len(data[k][1]) // 256)) for k in range(K)])) * args.local_epochs
+                         if args.boba_server_steps <= 0 else args.boba_server_steps)
+                STATE["srv"] = torch.stack([server_update(work, g, Xs, ys, steps, gen) for Xs, ys in SRV])
             if rec is not None:
                 rec.append(disp_stats(H))
             if m == 0:
                 D, sz = H, sizes[honest_ids]
             else:
                 mu, sd = H.mean(0), H.std(0)
-                c = craft(strat, mu, sd, torch.stack(poison).mean(0), K, m, H.norm(dim=1).median())
+                c = craft(strat, mu, sd, torch.stack(poison).mean(0), K, m, H.norm(dim=1).median(), H)
                 D = torch.cat([H, c.unsqueeze(0).repeat(m, 1)])
                 sz = torch.cat([sizes[honest_ids], sizes[sorted(mal)]])
             g = g + aggregate(agg, D, sz)
@@ -368,6 +451,9 @@ def run(args):
 
 def summarize(args):
     out = args.out
+    if not os.path.exists(os.path.join(out, "adaptive_results.csv")):   # e.g. --max-mal 0: clean baselines only
+        print("no attacked runs; clean baselines are in adaptive_baselines.csv")
+        return
     df = pd.read_csv(os.path.join(out, "adaptive_results.csv"))
     M = args.max_mal
     fmt = lambda x: f">{M}" if x > M else f"{x:g}"
@@ -473,6 +559,12 @@ def main():
     ap.add_argument("--parts", nargs="*", default=None, help="run only these partitions, e.g. iid dir0.1")
     ap.add_argument("--bucket-size", type=int, default=2)
     ap.add_argument("--cclip-iters", type=int, default=3)
+    ap.add_argument("--boba-f", type=int, default=4, help="number of Byzantine clients BOBA is configured to resist")
+    ap.add_argument("--boba-pmin", type=float, default=-0.5)
+    ap.add_argument("--boba-iters", type=int, default=20)
+    ap.add_argument("--boba-server-per-class", type=int, default=10)
+    ap.add_argument("--boba-server-steps", type=int, default=0, help="local steps for the server's per-class updates; "
+                    "0 = same as the median client")
     args = ap.parse_args()
     if args.curve:
         run(args)

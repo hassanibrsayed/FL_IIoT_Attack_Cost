@@ -1,0 +1,8 @@
+dataset,K,comparison,n,mean_diff,second_cheaper,equal,second_costlier,p
+Edge-IIoTset,10,iid vs dir0.1,10,1.7,9,1,0,0.00390625
+Edge-IIoTset,10,iid vs dir0.5,10,1.4,8,2,0,0.0078125
+Edge-IIoTset,10,dir0.5 vs dir0.1,10,0.3,4,3,3,1.0
+CIC-IoT2023,10,iid vs dir0.1,5,0.4,3,1,1,0.625
+CIC-IoT2023,10,iid vs dir0.5,5,0.8,3,2,0,0.25
+CIC-IoT2023,10,dir0.5 vs dir0.1,5,-0.4,2,0,3,1.0
+Edge-IIoTset,20,iid vs dir0.1,5,4.6,5,0,0,0.0625

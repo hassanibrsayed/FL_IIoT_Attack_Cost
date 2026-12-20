@@ -1,0 +1,11 @@
+partition,aggregator,seed,cost_recall,cost_f1,cost_any
+dir0.1,boba,0,4,4,4
+dir0.1,boba,1,4,2,2
+dir0.1,boba,2,4,2,2
+dir0.1,boba,3,4,1,1
+dir0.1,boba,4,4,2,2
+iid,boba,0,8,7,7
+iid,boba,1,8,6,6
+iid,boba,2,7,7,7
+iid,boba,3,7,7,7
+iid,boba,4,7,7,7
